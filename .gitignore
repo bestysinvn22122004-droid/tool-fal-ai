@@ -1,0 +1,30 @@
+# Build
+/target
+
+# Chrome profiles (chứa phiên đăng nhập, cookie — KHÔNG đẩy lên)
+/profiles
+
+# Video tải về & kho video
+/videos
+/Kho video*
+*.mp4
+
+# Log (có thể chứa token OAuth, email)
+/logs
+*.log
+
+# Cấu hình chứa secret: email, mật khẩu, tài khoản
+config.toml
+config_*.toml
+accounts.txt
+
+# Cookie đã trích
+**/fal_cookies.txt
+
+# Ảnh chụp debug (có thể lộ email/tài khoản)
+*.png
+
+# OS
+Thumbs.db
+.DS_Store
+desktop.ini

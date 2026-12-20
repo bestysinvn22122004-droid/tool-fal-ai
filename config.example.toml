@@ -1,0 +1,32 @@
+# Sao chép file này thành config.toml rồi điền thông tin thật.
+# config.toml (và config_*.toml, accounts.txt) đã bị .gitignore — KHÔNG commit secret.
+
+# Tài khoản mặc định (dùng khi chạy 1 account)
+email = "ban@example.com"
+password = "MAT_KHAU_CUA_BAN"
+profile_dir = "profiles/default"
+
+# Đường dẫn chrome.exe (bỏ trống = tự dò)
+# chrome_path = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+
+# Thời gian chờ tối đa (giây) cho mỗi bước đăng nhập/tạo video
+manual_timeout_secs = 300
+
+# Model fal mặc định chọn trong dropdown
+fal_model = "H3 Max Text to Video"
+
+# Nơi lưu video + mẫu tên file.
+# Placeholder: {email} {model} {chat} {date} {prompt}; trùng tên tự thêm _2, _3
+video_dir = "videos"
+video_name = "{email}_video"
+
+# Chạy hàng loạt: mỗi dòng "email|password" (hoặc để trong accounts.txt)
+accounts = [
+  # "acc1@example.com|matkhau1",
+  # "acc2@example.com|matkhau2",
+]
+
+# Nhiều prompt, mỗi prompt kèm số video muốn tạo
+[[prompts]]
+text = "Create a 5-second video: a cute orange cat playing with a ball of yarn in a cozy room, cinematic, slow motion"
+count = 2
