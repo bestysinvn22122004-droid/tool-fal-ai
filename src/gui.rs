@@ -434,6 +434,9 @@ impl App {
                 if ui.button("Lưu cookie fal (dòng 1)").clicked() {
                     self.start(Job::FalCookies);
                 }
+                if ui.button("🐳 Tạo + tải HappyWan (dòng 1)").clicked() {
+                    self.start(Job::Capture);
+                }
                 if ui.button("Lưu cấu hình").clicked() {
                     self.status = match self.save() {
                         Ok(()) => (format!("Đã lưu {}", self.config_path.display()), Color32::GRAY),
@@ -535,7 +538,7 @@ fn job_name(job: Job) -> &'static str {
         Job::Google => "Đăng nhập Google",
         Job::Wavespeed => "Đăng nhập WaveSpeed",
         Job::Happywan => "Đăng nhập HappyWan",
-        Job::Capture => "Bắt API tạo video",
+        Job::Capture => "HappyWan: chờ bấm tạo → tự poll + tải",
         Job::HappywanInspect => "Soi API HappyWan",
         Job::Fal => "Đăng nhập fal.ai",
         Job::FalCapture => "Tạo video (bấm thật) + tải về",
