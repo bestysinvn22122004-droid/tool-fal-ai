@@ -7,8 +7,10 @@ use anyhow::Result;
 use eframe::egui::{self, Color32, RichText};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use wavespeed_login::{
-    log_file_path, log_line, open_chrome_clean, run_fal_batch, run_job, take_logs, Config,
-    FAL_DEFAULT_MODEL, FAL_DEFAULT_NAME_TEMPLATE, FAL_DEFAULT_VIDEO_DIR, Job, PromptSpec,
+    log_file_path, log_line, mail_shop_buy, mail_shop_check, open_chrome_clean, run_both_batch,
+    run_fal_batch, run_happywan_batch, run_job, take_logs, Config, MailBuyResult, MailCheckResult,
+    MailProduct, FAL_DEFAULT_MODEL, FAL_DEFAULT_NAME_TEMPLATE, FAL_DEFAULT_VIDEO_DIR, Job,
+    PromptSpec,
 };
 
 /// Các model fal thường dùng (nhãn đúng như dropdown trên web).
@@ -26,6 +28,13 @@ const ACCENT: Color32 = Color32::from_rgb(124, 58, 237);
 enum Tab {
     Accounts,
     Run,
+}
+
+#[derive(Clone, Copy)]
+enum BatchTarget {
+    Fal,
+    HappyWan,
+    Both,
 }
 
 struct Running {
@@ -51,6 +60,15 @@ struct App {
     video_name: String,
     /// URL mở trong tab Chrome sạch.
     chrome_url: String,
+    /// Mua acc API (gmailvip / 1trieumail).
+    mail_provider: String,
+    mail_api_key: String,
+    mail_product_id: String,
+    mail_buy_qty: u32,
+    mail_balance: String,
+    mail_products: Vec<MailProduct>,
+    mail_check_task: Option<JoinHandle<Result<MailCheckResult>>>,
+    mail_buy_task: Option<JoinHandle<Result<MailBuyResult>>>,
     /// Tab đang xem.
     tab: Tab,
     rt: Runtime,
@@ -137,6 +155,14 @@ impl App {
             cfg.email.clear();
         }
 
+        let mail_provider = cfg
+            .mail_provider
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gmailvip".to_string());
+        let mail_api_key = cfg.mail_api_key.clone().unwrap_or_default();
+        let mail_product_id = cfg.mail_product_id.clone().unwrap_or_default();
+
         Self {
             config_path,
             accounts_path,
@@ -147,6 +173,14 @@ impl App {
             video_dir,
             video_name,
             chrome_url: "https://fal.ai/login".to_string(),
+            mail_provider,
+            mail_api_key,
+            mail_product_id,
+            mail_buy_qty: 1,
+            mail_balance: String::new(),
+            mail_products: Vec::new(),
+            mail_check_task: None,
+            mail_buy_task: None,
             tab: Tab::Accounts,
             rt: Runtime::new().expect("không tạo được tokio runtime"),
             running: Vec::new(),
@@ -173,6 +207,9 @@ impl App {
         self.cfg.fal_model = Some(self.fal_model.clone());
         self.cfg.video_dir = Some(self.video_dir.clone());
         self.cfg.video_name = Some(self.video_name.clone());
+        self.cfg.mail_provider = Some(self.mail_provider.clone());
+        self.cfg.mail_api_key = Some(self.mail_api_key.trim().to_string());
+        self.cfg.mail_product_id = Some(self.mail_product_id.clone());
     }
 
     fn save(&mut self) -> Result<()> {
@@ -206,6 +243,14 @@ impl App {
             .filter(|p| !p.text.trim().is_empty())
             .cloned()
             .collect()
+    }
+
+    /// Mở Chrome sạch cho 1 email tại URL chỉ định và cập nhật thanh trạng thái.
+    fn open_site_chrome(&mut self, email: &str, url: &str, site_label: &str) {
+        self.status = match open_chrome_clean(&self.cfg, email, url) {
+            Ok(()) => (format!("Đã mở Chrome {site_label}: {email}"), Color32::GRAY),
+            Err(e) => (format!("Lỗi mở Chrome {site_label}: {e:#}"), Color32::RED),
+        };
     }
 
     /// Profile của tài khoản đã tồn tại trên đĩa chưa (đã từng đăng nhập/tạo).
@@ -246,6 +291,54 @@ impl App {
                             Err(e) => (format!("Lỗi: {e:#}"), Color32::RED),
                         };
                     }
+                    if ui.button("Tab → |").clicked() {
+                        let converted: Vec<String> = self
+                            .accounts
+                            .lines()
+                            .map(|l| {
+                                let t = l.trim();
+                                if t.is_empty() || t.starts_with('#') {
+                                    t.to_string()
+                                } else if t.contains('\t') {
+                                    t.split('\t')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join("|")
+                                } else {
+                                    t.to_string()
+                                }
+                            })
+                            .collect();
+                        self.accounts = converted.join("\n");
+                        self.status = ("Đã chuyển Tab → |".into(), Color32::GRAY);
+                    }
+                    if ui.button("Dọn trống & trùng").clicked() {
+                        let mut seen = std::collections::HashSet::new();
+                        let mut cleaned = Vec::new();
+                        for l in self.accounts.lines() {
+                            let t = l.trim();
+                            if t.is_empty() {
+                                continue;
+                            }
+                            if t.starts_with('#') {
+                                cleaned.push(t.to_string());
+                                continue;
+                            }
+                            let key = t.split('|').next().unwrap_or("").trim().to_lowercase();
+                            if !key.is_empty() && seen.insert(key) {
+                                cleaned.push(t.to_string());
+                            }
+                        }
+                        self.accounts = cleaned.join("\n");
+                        let _ = self.save_accounts();
+                        self.status = ("Đã dọn trống & lọc trùng tài khoản".into(), Color32::GRAY);
+                    }
+                    if ui.button("🗑 Xoá hết").clicked() {
+                        self.accounts.clear();
+                        let _ = self.save_accounts();
+                        self.status = ("Đã xoá toàn bộ danh sách tài khoản".into(), Color32::GRAY);
+                    }
                     if ui.button("📝 Notepad").clicked() {
                         let _ = self.save_accounts();
                         let _ = std::process::Command::new("notepad.exe")
@@ -255,6 +348,107 @@ impl App {
                 });
             });
         });
+
+        ui.add_space(6.0);
+        // Khung mua acc API (gmailvip.vn / 1trieumail.com).
+        egui::CollapsingHeader::new(RichText::new("🛒 Mua acc API (gmailvip.vn / 1trieumail.com)").strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                let shop_busy = self.mail_check_task.is_some() || self.mail_buy_task.is_some();
+                ui.add_enabled_ui(!shop_busy, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Web:");
+                        egui::ComboBox::from_id_salt("mail_provider")
+                            .width(120.0)
+                            .selected_text(if self.mail_provider == "1trieumail" {
+                                "1trieumail.com"
+                            } else {
+                                "gmailvip.vn"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.mail_provider,
+                                    "gmailvip".to_string(),
+                                    "gmailvip.vn",
+                                );
+                                ui.selectable_value(
+                                    &mut self.mail_provider,
+                                    "1trieumail".to_string(),
+                                    "1trieumail.com",
+                                );
+                            });
+                        ui.label("API Key:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mail_api_key)
+                                .desired_width(240.0)
+                                .password(true)
+                                .hint_text("Dán API Key..."),
+                        );
+                        if ui.button("🔄 Kiểm tra & Tải gói").clicked() {
+                            let _ = self.save();
+                            let prov = self.mail_provider.clone();
+                            let key = self.mail_api_key.trim().to_string();
+                            self.mail_check_task = Some(self.rt.spawn_blocking(move || {
+                                mail_shop_check(&prov, &key)
+                            }));
+                            self.status = (
+                                "Đang kiểm tra số dư & tải gói mail...".into(),
+                                Color32::from_rgb(40, 120, 220),
+                            );
+                        }
+                    });
+                    if !self.mail_balance.is_empty() {
+                        ui.label(RichText::new(&self.mail_balance).color(Color32::from_rgb(30, 150, 70)));
+                    }
+                    ui.horizontal(|ui| {
+                        let selected_label = self
+                            .mail_products
+                            .iter()
+                            .find(|p| p.id == self.mail_product_id)
+                            .map(|p| format!("{} ({}đ | còn {})", p.name, p.price, p.amount))
+                            .unwrap_or_else(|| {
+                                if self.mail_products.is_empty() {
+                                    "(Bấm Kiểm tra & Tải gói trước)".to_string()
+                                } else {
+                                    "Chọn gói mail...".to_string()
+                                }
+                            });
+                        ui.label("Gói:");
+                        egui::ComboBox::from_id_salt("mail_product")
+                            .width(290.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for p in &self.mail_products {
+                                    let lbl = format!(
+                                        "{} — {}đ (còn {})",
+                                        p.name, p.price, p.amount
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.mail_product_id,
+                                        p.id.clone(),
+                                        lbl,
+                                    );
+                                }
+                            });
+                        ui.label("SL:");
+                        ui.add(egui::DragValue::new(&mut self.mail_buy_qty).range(1..=50));
+                        if ui.button("🛒 Mua & Thêm acc").clicked() {
+                            let _ = self.save();
+                            let prov = self.mail_provider.clone();
+                            let key = self.mail_api_key.trim().to_string();
+                            let pid = self.mail_product_id.clone();
+                            let qty = self.mail_buy_qty;
+                            self.mail_buy_task = Some(self.rt.spawn_blocking(move || {
+                                mail_shop_buy(&prov, &key, &pid, qty)
+                            }));
+                            self.status = (
+                                format!("Đang mua {qty} acc qua API..."),
+                                Color32::from_rgb(40, 120, 220),
+                            );
+                        }
+                    });
+                });
+            });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -296,26 +490,15 @@ impl App {
                             if ui.button("🗑 Xoá").clicked() {
                                 delete = Some(idx);
                             }
-                            if ui.button("🌐 Mở Chrome").clicked() {
-                                self.status =
-                                    match open_chrome_clean(&self.cfg, &email, &self.chrome_url) {
-                                        Ok(()) => (format!("Đã mở Chrome: {email}"), Color32::GRAY),
-                                        Err(e) => (format!("Lỗi mở Chrome: {e:#}"), Color32::RED),
-                                    };
+                            if ui.button("🌐 Mở URL").clicked() {
+                                let url = self.chrome_url.clone();
+                                self.open_site_chrome(&email, &url, "URL");
                             }
-                            if ui.button("🐳 Mở HappyWan").clicked() {
-                                self.status = match open_chrome_clean(
-                                    &self.cfg,
-                                    &email,
-                                    "https://www.happywan.com/",
-                                ) {
-                                    Ok(()) => {
-                                        (format!("Đã mở HappyWan: {email}"), Color32::GRAY)
-                                    }
-                                    Err(e) => {
-                                        (format!("Lỗi mở HappyWan: {e:#}"), Color32::RED)
-                                    }
-                                };
+                            if ui.button("🎬 Chrome fal.ai").clicked() {
+                                self.open_site_chrome(&email, "https://fal.ai/agent", "fal.ai");
+                            }
+                            if ui.button("🐳 Chrome HappyWan").clicked() {
+                                self.open_site_chrome(&email, "https://www.happywan.com/", "HappyWan");
                             }
                         });
                     });
@@ -370,6 +553,12 @@ impl App {
                             .desired_width(170.0)
                             .hint_text("{email}_video"),
                     );
+                    if ui.button("📂 Mở thư mục").clicked() {
+                        let raw = PathBuf::from(self.video_dir.trim());
+                        let dir = if raw.is_absolute() { raw } else { self.cfg.base_dir.join(raw) };
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                    }
                 });
                 ui.label(
                     RichText::new(
@@ -423,10 +612,39 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("▶ Chạy tất cả (tạo video)").strong()))
+                    .add(egui::Button::new(
+                        RichText::new("🚀 Chạy TẤT CẢ fal.ai (A→Z)").strong(),
+                    ))
                     .clicked()
                 {
-                    self.start_batch();
+                    self.start_batch(BatchTarget::Fal);
+                }
+                if ui
+                    .add(egui::Button::new(
+                        RichText::new("🚀 Chạy TẤT CẢ HappyWan (A→Z)").strong(),
+                    ))
+                    .clicked()
+                {
+                    self.start_batch(BatchTarget::HappyWan);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("🔥 Chạy TẤT CẢ CẢ 2 WEB (fal.ai + HappyWan)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.start_batch(BatchTarget::Both);
+                }
+                if ui.button("🔑 Google (dòng 1)").clicked() {
+                    self.start(Job::Google);
+                }
+                if ui.button("🐳 Login HappyWan (dòng 1)").clicked() {
+                    self.start(Job::Happywan);
                 }
                 if ui.button("Đăng nhập fal (dòng 1)").clicked() {
                     self.start(Job::Fal);
@@ -441,6 +659,17 @@ impl App {
                     };
                 }
             });
+            let first_email = parse_accounts(&self.accounts)
+                .into_iter()
+                .next()
+                .map(|(e, _)| e)
+                .unwrap_or_default();
+            if ui.button("🐳 Mở Chrome HappyWan").clicked() {
+                self.open_site_chrome(&first_email, "https://www.happywan.com/", "HappyWan");
+            }
+            if ui.button("🎬 Mở Chrome fal.ai").clicked() {
+                self.open_site_chrome(&first_email, "https://fal.ai/agent", "fal.ai");
+            }
             if busy && ui.button("■ Dừng tất cả").clicked() {
                 for r in &self.running {
                     let _ = r.stop.send(true);
@@ -449,8 +678,8 @@ impl App {
         });
     }
 
-    /// Chạy tất cả tài khoản song song, mỗi tài khoản tạo toàn bộ prompt × số lượng.
-    fn start_batch(&mut self) {
+    /// Chạy tất cả tài khoản song song trên fal.ai, HappyWan, hoặc cả 2 web từ A->Z.
+    fn start_batch(&mut self, target: BatchTarget) {
         if let Err(e) = self.save() {
             self.status = (format!("Không lưu được config: {e:#}"), Color32::RED);
             return;
@@ -470,11 +699,22 @@ impl App {
             let cfg = self.cfg.for_account(&email, &password);
             let prompts = prompts.clone();
             let (tx, rx) = watch::channel(false);
-            let handle = self.rt.spawn(async move { run_fal_batch(&cfg, prompts, rx).await });
+            let handle = match target {
+                BatchTarget::Fal => self.rt.spawn(async move { run_fal_batch(&cfg, prompts, rx).await }),
+                BatchTarget::HappyWan => {
+                    self.rt.spawn(async move { run_happywan_batch(&cfg, prompts, rx).await })
+                }
+                BatchTarget::Both => self.rt.spawn(async move { run_both_batch(&cfg, prompts, rx).await }),
+            };
             self.running.push(Running { label: email, handle, stop: tx });
         }
+        let site = match target {
+            BatchTarget::Fal => "fal.ai (A→Z)",
+            BatchTarget::HappyWan => "HappyWan (A→Z + xóa logo)",
+            BatchTarget::Both => "CẢ 2 WEB (fal.ai + HappyWan)",
+        };
         self.status = (
-            format!("Đang chạy {} tài khoản × {} video...", self.running.len(), total_videos),
+            format!("Đang chạy {site}: {} tài khoản × {} video...", self.running.len(), total_videos),
             Color32::from_rgb(40, 120, 220),
         );
     }
@@ -508,6 +748,75 @@ impl App {
     }
 
     fn poll_jobs(&mut self) {
+        if let Some(h) = self.mail_check_task.take() {
+            if h.is_finished() {
+                match self.rt.block_on(h) {
+                    Ok(Ok(res)) => {
+                        self.mail_balance = format!(
+                            "Tài khoản: {} | Số dư: {}",
+                            res.username, res.money_raw
+                        );
+                        self.mail_products = res.products;
+                        if self.mail_product_id.is_empty()
+                            || !self.mail_products.iter().any(|p| p.id == self.mail_product_id)
+                        {
+                            if let Some(first) = self
+                                .mail_products
+                                .iter()
+                                .find(|p| p.amount > 0)
+                                .or_else(|| self.mail_products.first())
+                            {
+                                self.mail_product_id = first.id.clone();
+                            }
+                        }
+                        self.status = (
+                            format!("Đã tải {} gói mail.", self.mail_products.len()),
+                            Color32::from_rgb(30, 150, 70),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        self.status = (format!("Lỗi API mail: {e:#}"), Color32::RED);
+                    }
+                    Err(e) => {
+                        self.status = (format!("Lỗi nội bộ: {e}"), Color32::RED);
+                    }
+                }
+            } else {
+                self.mail_check_task = Some(h);
+            }
+        }
+        if let Some(h) = self.mail_buy_task.take() {
+            if h.is_finished() {
+                match self.rt.block_on(h) {
+                    Ok(Ok(res)) => {
+                        let count = res.lines.len();
+                        if !res.lines.is_empty() {
+                            if !self.accounts.trim_end().is_empty() {
+                                self.accounts.push('\n');
+                            }
+                            self.accounts.push_str(&res.lines.join("\n"));
+                            let _ = self.save_accounts();
+                        }
+                        if !res.money_raw.is_empty() {
+                            self.mail_balance = format!("Số dư còn lại: {}", res.money_raw);
+                        }
+                        log_line(format!("[Mua acc API] {} — đã thêm {count} acc", res.msg));
+                        self.status = (
+                            format!("✅ Đã mua & thêm {count} acc vào danh sách!"),
+                            Color32::from_rgb(30, 150, 70),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        self.status = (format!("Lỗi mua acc: {e:#}"), Color32::RED);
+                    }
+                    Err(e) => {
+                        self.status = (format!("Lỗi nội bộ: {e}"), Color32::RED);
+                    }
+                }
+            } else {
+                self.mail_buy_task = Some(h);
+            }
+        }
         let mut done = Vec::new();
         for (i, r) in self.running.iter().enumerate() {
             if r.handle.is_finished() {
@@ -572,7 +881,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_jobs();
         self.logs.extend(take_logs());
-        if !self.running.is_empty() {
+        if !self.running.is_empty()
+            || self.mail_check_task.is_some()
+            || self.mail_buy_task.is_some()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(300));
         }
         let busy = !self.running.is_empty();

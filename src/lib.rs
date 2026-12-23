@@ -273,6 +273,15 @@ pub struct Config {
     /// Danh sách prompt + số video cho chế độ chạy hàng loạt.
     #[serde(default)]
     pub prompts: Vec<PromptSpec>,
+    /// Nhà cung cấp mua mail API ("gmailvip" hoặc "1trieumail").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_provider: Option<String>,
+    /// API Key của gmailvip.vn / 1trieumail.com.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_api_key: Option<String>,
+    /// ID gói mail được chọn gần nhất.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_product_id: Option<String>,
     /// Thư mục chứa file config: đường dẫn tương đối được tính từ đây.
     #[serde(skip)]
     pub base_dir: PathBuf,
@@ -312,6 +321,9 @@ impl Default for Config {
             video_name: None,
             accounts: Vec::new(),
             prompts: Vec::new(),
+            mail_provider: None,
+            mail_api_key: None,
+            mail_product_id: None,
             base_dir: std::env::current_dir().unwrap_or_default(),
         }
     }
@@ -435,6 +447,11 @@ async fn launch_cdp(cfg: &Config) -> Result<Session> {
         .arg(format!("--remote-debugging-port={port}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        .arg("--new-window")
+        .arg("--disable-background-timer-throttling")
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg("--disable-renderer-backgrounding")
+        .arg("--disable-features=CalculateNativeWinOcclusion")
         .arg("--lang=vi-VN")
         .arg("--window-size=1280,900")
         .arg("about:blank")
@@ -1154,6 +1171,7 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
     // Bấm 'Continue with Google'.
     if click_by_text(&page, "continue with google").await
         || click_by_text(&page, "sign in with google").await
+        || click_by_text(&page, "sign up with google").await
     {
         say!("[fal] Bấm 'Continue with Google'...");
     } else {
@@ -1166,6 +1184,7 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
     let mut last_click = Instant::now();
     let mut ok_streak = 0;
     let mut oauth_attempts: u32 = 1; // đã bấm 1 lần ở trên
+    let mut tried_signup = false;
 
     loop {
         if *stop.borrow() {
@@ -1230,7 +1249,17 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
                     shot.display()
                 );
             }
+            if !tried_signup
+                && (last_url.contains("error=") || last_url.contains("/login"))
+                && (click_by_text(&page, "sign up").await
+                    || click_by_text(&page, "create account").await)
+            {
+                tried_signup = true;
+                say!("[fal] Login không vào được — chuyển sang bấm 'Sign up'...");
+                last_click = Instant::now();
+            }
             if click_by_text(&page, "continue with google").await
+                || click_by_text(&page, "sign up with google").await
                 || click_by_text(&page, "sign in with google").await
             {
                 oauth_attempts += 1;
@@ -2057,7 +2086,7 @@ async fn fal_batch(
 }
 
 /// Chạy hàng loạt cho MỘT tài khoản: mở Chrome riêng, đăng nhập, tạo video theo prompts rồi đóng.
-/// GUI gọi hàm này song song cho từng tài khoản.
+/// GUI gọi hàm này song song cho từng tài khoản (A->Z: Google -> fal.ai -> Tạo -> Tải).
 pub async fn run_fal_batch(
     cfg: &Config,
     prompts: Vec<PromptSpec>,
@@ -2066,7 +2095,10 @@ pub async fn run_fal_batch(
     cfg.validate()?;
     let session = launch_cdp(cfg).await?;
     let mut stop_work = stop.clone();
-    let work = fal_batch(&session.browser, cfg, &prompts, &mut stop_work);
+    let work = async {
+        ensure_google(&session.browser, cfg, &mut stop_work).await?;
+        fal_batch(&session.browser, cfg, &prompts, &mut stop_work).await
+    };
     let result = tokio::select! {
         r = work => r,
         true = stopped(&mut stop) => Err(anyhow!("Đã dừng theo yêu cầu")),
@@ -2074,6 +2106,658 @@ pub async fn run_fal_batch(
     match &result {
         Ok(()) => say!("[{}] Hoàn tất.", cfg.email),
         Err(e) => say!("[{}] Lỗi: {e:#}", cfg.email),
+    }
+    session.close().await;
+    result
+}
+
+/// Đọc tỷ lệ khung hình (mặc định 9:16) và thời lượng giây (3..=30, mặc định 15 nếu prompt có 15s) từ prompt.
+fn happywan_parse_prompt_params(prompt: &str) -> (&'static str, u32) {
+    let aspect = if prompt.contains("16:9") {
+        "16:9"
+    } else if prompt.contains("3:4") {
+        "3:4"
+    } else if prompt.contains("4:3") {
+        "4:3"
+    } else if prompt.contains("1:1") {
+        "1:1"
+    } else {
+        "9:16"
+    };
+    let lower = prompt.to_lowercase();
+    let mut dur = 5u32;
+    let bytes = lower.as_bytes();
+    for (i, _) in lower.match_indices("second") {
+        let prefix = lower[..i].trim_end();
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<u32>() {
+            if (3..=30).contains(&n) {
+                dur = n;
+                break;
+            }
+        }
+    }
+    if dur == 5 {
+        for i in 0..bytes.len() {
+            if bytes[i] == b's' && i > 0 && bytes[i - 1].is_ascii_digit() {
+                let next_ok = i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic();
+                if next_ok {
+                    let mut j = i;
+                    while j > 0 && bytes[j - 1].is_ascii_digit() {
+                        j -= 1;
+                    }
+                    if let Ok(n) = lower[j..i].parse::<u32>() {
+                        if (3..=30).contains(&n) {
+                            dur = n;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (aspect, dur)
+}
+
+/// Tìm URL .mp4 nằm bên trong CÙNG object JSON chứa đúng `task_id` (tránh tải nhầm video mẫu/cũ).
+fn find_mp4_for_task(val: &serde_json::Value, task_id: &str) -> Option<String> {
+    fn first_mp4_in_value(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => {
+                if s.starts_with("http") && s.contains(".mp4") {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            }
+            serde_json::Value::Array(arr) => arr.iter().find_map(first_mp4_in_value),
+            serde_json::Value::Object(map) => {
+                for key in ["videoUrl", "outputUrl", "resultUrl", "playUrl", "url", "mp4Url"] {
+                    if let Some(found) = map.get(key).and_then(first_mp4_in_value) {
+                        return Some(found);
+                    }
+                }
+                map.values().find_map(first_mp4_in_value)
+            }
+            _ => None,
+        }
+    }
+
+    match val {
+        serde_json::Value::Object(map) => {
+            let matches_id = ["taskId", "id", "task_id"].iter().any(|k| {
+                map.get(*k)
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s == task_id,
+                        serde_json::Value::Number(n) => n.to_string() == task_id,
+                        _ => false,
+                    })
+                    .unwrap_or(false)
+            });
+            if matches_id {
+                if let Some(mp4) = first_mp4_in_value(val) {
+                    return Some(mp4);
+                }
+            }
+            map.values().find_map(|v| find_mp4_for_task(v, task_id))
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(|v| find_mp4_for_task(v, task_id)),
+        _ => None,
+    }
+}
+
+/// Tìm script inpaint_logo.py cạnh file exe hoặc ở thư mục hiện tại.
+fn find_inpaint_script() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("inpaint_logo.py"));
+            if let Some(p2) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(p2.join("inpaint_logo.py"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("inpaint_logo.py"));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Gọi inpaint_logo.py xóa watermark HappyWan ở góc dưới phải; trả về true nếu xóa thành công.
+fn happywan_remove_logo(raw_path: &Path, out_path: &Path) -> Result<()> {
+    let script = find_inpaint_script()
+        .context("Không tìm thấy inpaint_logo.py để xóa logo HappyWan")?;
+    let mut cmd = std::process::Command::new("python");
+    cmd.arg(&script)
+        .arg(raw_path)
+        .arg(out_path)
+        .arg("--pct")
+        .arg("12");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let output = cmd.output().context("Không chạy được python inpaint_logo.py")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("inpaint_logo.py lỗi: {err}");
+    }
+    let sz = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    if sz == 0 {
+        bail!("File sau khi xóa logo bị rỗng");
+    }
+    Ok(())
+}
+
+/// Tạo video hàng loạt trên HappyWan: chọn Wan 3.0 / 480P / tỷ lệ & số giây theo prompt,
+/// bắt đúng taskId từ POST /api/v2/tasks, poll đúng taskId rồi tải về + xóa logo HappyWan.
+async fn happywan_batch(
+    browser: &Browser,
+    cfg: &Config,
+    prompts: &[PromptSpec],
+    stop: &mut watch::Receiver<bool>,
+) -> Result<()> {
+    use chromiumoxide::cdp::browser_protocol::network::{EnableParams, EventResponseReceived, GetResponseBodyParams};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    happywan_login(browser, cfg, stop).await?;
+
+    let mut page = None;
+    for p in browser.pages().await.unwrap_or_default() {
+        if url_of(&p).await.contains("happywan.com") {
+            page = Some(p);
+            break;
+        }
+    }
+    let page = page.context("Không tìm thấy tab happywan sau khi đăng nhập")?;
+    let _ = page.execute(EnableParams::default()).await;
+
+    let created_task: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+    let task_mp4s: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let active_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    if let Ok(mut res) = page.event_listener::<EventResponseReceived>().await {
+        let p_body = page.clone();
+        let created_slot = created_task.clone();
+        let mp4_map = task_mp4s.clone();
+        let active_slot = active_task_id.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = res.next().await {
+                let u = ev.response.url.clone();
+                if !u.contains("aorizon.com/api") && !u.contains("gw.happyhorse.com/api") {
+                    continue;
+                }
+                let is_create = u.contains("aorizon.com/api/v2/tasks") && !u.contains("/price");
+                let is_poll = u.contains("/tasks") || u.contains("/session") || u.contains("/work");
+                if !is_create && !is_poll {
+                    continue;
+                }
+                let rid = ev.request_id.clone();
+                let p = p_body.clone();
+                let created_slot = created_slot.clone();
+                let mp4_map = mp4_map.clone();
+                let active_slot = active_slot.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(500)).await;
+                    if let Ok(b) = p.execute(GetResponseBodyParams::new(rid)).await {
+                        let body = &b.body;
+                        if is_create && (body.contains("RGV587") || body.contains("_____tmd_____")) {
+                            *created_slot.lock().unwrap() = Some(Err("CAPTCHA_SLIDER".to_string()));
+                            return;
+                        }
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                            if is_create {
+                                let tid = json.get("data").and_then(|d| {
+                                    let val = d.get("taskId").or_else(|| d.get("id")).unwrap_or(d);
+                                    match val {
+                                        serde_json::Value::String(s) => Some(s.clone()),
+                                        serde_json::Value::Number(n) => Some(n.to_string()),
+                                        _ => None,
+                                    }
+                                });
+                                if let Some(id) = tid {
+                                    let mut g = created_slot.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(Ok(id));
+                                    }
+                                }
+                            }
+                            if let Some(target_id) = active_slot.lock().unwrap().clone() {
+                                if let Some(mp4) = find_mp4_for_task(&json, &target_id) {
+                                    mp4_map.lock().unwrap().insert(target_id, mp4);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let total: u32 = prompts.iter().filter(|p| !p.text.trim().is_empty()).map(|p| p.count).sum();
+    if total == 0 {
+        bail!("Chưa có prompt nào để tạo video");
+    }
+
+    let mut made = 0u32;
+    let mut ok_cnt = 0u32;
+    for (pi, spec) in prompts.iter().enumerate() {
+        let text = spec.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let (aspect, dur) = happywan_parse_prompt_params(text);
+        for k in 0..spec.count {
+            if *stop.borrow() {
+                bail!("Đã dừng theo yêu cầu");
+            }
+            made += 1;
+            say!(
+                "[happywan-batch] ({made}/{total}) prompt #{} video {}/{} (Wan 3.0 · 480P · {aspect} · {dur}s)",
+                pi + 1,
+                k + 1,
+                spec.count
+            );
+
+            *created_task.lock().unwrap() = None;
+            *active_task_id.lock().unwrap() = None;
+
+            let _ = page.goto(HAPPYWAN_URL).await;
+            sleep(Duration::from_secs(6)).await;
+
+            let aspect_js = serde_json::to_string(aspect).unwrap();
+            let dur_js = serde_json::to_string(&dur.to_string()).unwrap();
+            let prompt_js = serde_json::to_string(text).unwrap();
+
+            // 1) Chọn Model Wan 3.0
+            let _ = page
+                .evaluate_expression(
+                    r#"(() => {
+                        const b = document.querySelector('button[aria-label="Select model version"]');
+                        if (b) b.click();
+                    })()"#,
+                )
+                .await;
+            sleep(Duration::from_millis(600)).await;
+            let _ = page
+                .evaluate_expression(
+                    r#"(() => {
+                        const pop = document.querySelector('[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"]');
+                        if (!pop) return;
+                        const items = [...pop.querySelectorAll('button, [role="menuitem"], [role="option"], div')];
+                        const target = items.find(el => (el.innerText || '').includes('3.0'));
+                        if (target) target.click();
+                    })()"#,
+                )
+                .await;
+            sleep(Duration::from_millis(600)).await;
+
+            // 2) Chọn 480P + aspect ratio
+            let _ = page
+                .evaluate_expression(
+                    r#"(() => {
+                        const b = document.querySelector('button[aria-label="Select generation settings"]');
+                        if (b) b.click();
+                    })()"#,
+                )
+                .await;
+            sleep(Duration::from_millis(600)).await;
+            let _ = page
+                .evaluate_expression(format!(
+                    r#"(() => {{
+                        const els = [...document.querySelectorAll('*')].filter(e => e.offsetParent && e.children.length === 0);
+                        const p480 = els.find(e => (e.innerText || '').trim() === '480P');
+                        if (p480) p480.click();
+                        const asp = els.find(e => (e.innerText || '').trim() === {aspect_js});
+                        if (asp) asp.click();
+                        document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
+                    }})()"#
+                ))
+                .await;
+            sleep(Duration::from_millis(500)).await;
+
+            // 3) Chọn thời lượng
+            let _ = page
+                .evaluate_expression(
+                    r#"(() => {
+                        const b = document.querySelector('button[aria-label="Select video duration"]');
+                        if (b) b.click();
+                    })()"#,
+                )
+                .await;
+            sleep(Duration::from_millis(600)).await;
+            let _ = page
+                .evaluate_expression(format!(
+                    r#"(() => {{
+                        const pop = document.querySelector('[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"]');
+                        if (pop) {{
+                            const inp = pop.querySelector('input[type="number"], input');
+                            if (inp) {{
+                                inp.focus();
+                                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                                setter.call(inp, {dur_js});
+                                inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                inp.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }}));
+                            }}
+                        }}
+                        document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
+                    }})()"#
+                ))
+                .await;
+            sleep(Duration::from_millis(500)).await;
+
+            // 4) Điền prompt (React native setter)
+            let filled = page
+                .evaluate_expression(format!(
+                    r#"(() => {{
+                        const ed = document.querySelector('textarea');
+                        if (!ed) return 'no-editor';
+                        ed.focus();
+                        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+                        setter.call(ed, {prompt_js});
+                        ed.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        ed.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        return 'filled:' + ed.value.length;
+                    }})()"#
+                ))
+                .await
+                .ok()
+                .and_then(|v| v.into_value::<String>().ok())
+                .unwrap_or_default();
+            say!("[happywan-batch] Điền prompt: {filled}");
+            sleep(Duration::from_millis(1200)).await;
+
+            // 5) Bấm nút Generate video
+            let clicked = page
+                .evaluate_expression(
+                    r#"(() => {
+                        const b = document.querySelector('button[aria-label^="Generate video"]');
+                        if (!b) return 'no-generate-btn';
+                        if (b.disabled) return 'disabled:' + (b.getAttribute('aria-label') || '');
+                        b.click();
+                        return 'clicked:' + (b.getAttribute('aria-label') || '');
+                    })()"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_value::<String>().ok())
+                .unwrap_or_default();
+            say!("[happywan-batch] Bấm tạo: {clicked}");
+
+            // 6) Chờ bắt chính xác taskId từ POST /api/v2/tasks
+            let tid_deadline = Instant::now() + Duration::from_secs(35);
+            let mut task_id = String::new();
+            while Instant::now() < tid_deadline {
+                if *stop.borrow() {
+                    bail!("Đã dừng theo yêu cầu");
+                }
+                if let Some(res) = created_task.lock().unwrap().take() {
+                    match res {
+                        Ok(id) => {
+                            task_id = id;
+                            break;
+                        }
+                        Err(e) if e == "CAPTCHA_SLIDER" => {
+                            say!(">>> [happywan-batch] Dính CAPTCHA trượt Alibaba. Hãy kéo CAPTCHA ngay trên cửa sổ Chrome!");
+                        }
+                        Err(e) => {
+                            say!("[happywan-batch] Lỗi tạo task: {e}");
+                            break;
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+
+            if task_id.is_empty() {
+                say!("[happywan-batch] Không bắt được taskId cho video này (có thể thiếu credit hoặc lỗi), bỏ qua.");
+                continue;
+            }
+
+            *active_task_id.lock().unwrap() = Some(task_id.clone());
+            say!("[happywan-batch] Đã bắt được taskId={task_id}. Đang chờ đúng taskId này render xong...");
+
+            // 7) Chờ đúng taskId render xong (poll API theo taskId, KHÔNG quét <video> trên DOM)
+            let poll_deadline = Instant::now() + Duration::from_secs(cfg.manual_timeout_secs.max(600));
+            let mut mp4_url = String::new();
+            let tid_js = serde_json::to_string(&task_id).unwrap();
+            while Instant::now() < poll_deadline {
+                if *stop.borrow() {
+                    bail!("Đã dừng theo yêu cầu");
+                }
+                if let Some(u) = task_mp4s.lock().unwrap().get(&task_id).cloned() {
+                    mp4_url = u;
+                    break;
+                }
+                // Chủ động query API task detail theo taskId trong context trình duyệt
+                let fetched = eval_json(
+                    &page,
+                    format!(
+                        r#"(async () => {{
+                            try {{
+                                const r = await fetch('https://api-gateway.aorizon.com/api/v2/tasks/' + encodeURIComponent({tid_js}), {{credentials:'include'}});
+                                if (!r.ok) return null;
+                                return await r.json();
+                            }} catch(e) {{ return null; }}
+                        }})()"#
+                    ),
+                )
+                .await;
+                if let Ok(json) = fetched {
+                    if let Some(u) = find_mp4_for_task(&json, &task_id) {
+                        mp4_url = u;
+                        break;
+                    }
+                }
+                sleep(Duration::from_secs(4)).await;
+            }
+
+            if mp4_url.is_empty() {
+                say!("[happywan-batch] Hết giờ chờ mà chưa thấy URL cho taskId={task_id}");
+                continue;
+            }
+
+            say!("[happywan-batch] URL đúng taskId={task_id}: {mp4_url}");
+            let out_path = video_out_path(cfg, &task_id);
+            let raw_path = out_path.with_extension("raw.mp4");
+
+            let bytes = reqwest::get(&mp4_url)
+                .await
+                .context("Không tải được file mp4 từ HappyWan")?
+                .bytes()
+                .await
+                .context("Lỗi đọc bytes mp4")?;
+            std::fs::write(&raw_path, &bytes)
+                .with_context(|| format!("Không ghi được {}", raw_path.display()))?;
+            say!(
+                "[happywan-batch] Đã tải bản gốc ({} KB), đang xóa logo HappyWan...",
+                bytes.len() / 1024
+            );
+
+            match happywan_remove_logo(&raw_path, &out_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&raw_path);
+                    let final_kb = std::fs::metadata(&out_path).map(|m| m.len() / 1024).unwrap_or(0);
+                    say!("[happywan-batch] ✅ Đã lưu video KHÔNG LOGO: {} ({final_kb} KB)", out_path.display());
+                    ok_cnt += 1;
+                }
+                Err(e) => {
+                    let _ = std::fs::rename(&raw_path, &out_path);
+                    say!("[happywan-batch] ⚠️ Xóa logo lỗi ({e:#}), đã giữ bản gốc tại {}", out_path.display());
+                    ok_cnt += 1;
+                }
+            }
+            sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    say!("[happywan-batch] ✅ Hoàn tất: {ok_cnt}/{total} video.");
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MailProduct {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub price: serde_json::Value,
+    #[serde(default)]
+    pub amount: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MailCheckResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub money_raw: String,
+    #[serde(default)]
+    pub products: Vec<MailProduct>,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MailBuyResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub msg: String,
+    #[serde(default)]
+    pub money_raw: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+fn find_mail_shop_cli() -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("mail_shop_cli.py"));
+            if let Some(p2) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(p2.join("mail_shop_cli.py"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("mail_shop_cli.py"));
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .context("Không tìm thấy mail_shop_cli.py")
+}
+
+fn run_mail_shop_cli(args: &[&str]) -> Result<String> {
+    let script = find_mail_shop_cli()?;
+    let mut cmd = std::process::Command::new("python");
+    cmd.arg(&script).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().context("Không chạy được python mail_shop_cli.py")?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if txt.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("mail_shop_cli.py không trả dữ liệu: {err}");
+    }
+    Ok(txt)
+}
+
+/// Kiểm tra số dư và danh sách gói mail từ gmailvip.vn / 1trieumail.com.
+pub fn mail_shop_check(provider: &str, api_key: &str) -> Result<MailCheckResult> {
+    let raw = run_mail_shop_cli(&["check", "--provider", provider, "--key", api_key])?;
+    let res: MailCheckResult = serde_json::from_str(&raw).context("Lỗi parse JSON mail_shop_check")?;
+    if !res.ok {
+        bail!("{}", if res.error.is_empty() { "Lỗi kiểm tra API mail" } else { &res.error });
+    }
+    Ok(res)
+}
+
+/// Mua gói mail qua API và trả về danh sách `email|password`.
+pub fn mail_shop_buy(provider: &str, api_key: &str, product_id: &str, amount: u32) -> Result<MailBuyResult> {
+    let amt = amount.to_string();
+    let raw = run_mail_shop_cli(&[
+        "buy",
+        "--provider",
+        provider,
+        "--key",
+        api_key,
+        "--product",
+        product_id,
+        "--amount",
+        &amt,
+    ])?;
+    let res: MailBuyResult = serde_json::from_str(&raw).context("Lỗi parse JSON mail_shop_buy")?;
+    if !res.ok {
+        bail!("{}", if res.error.is_empty() { "Lỗi mua mail API" } else { &res.error });
+    }
+    Ok(res)
+}
+
+/// Chạy hàng loạt HappyWan cho MỘT tài khoản (A->Z: Google -> HappyWan -> Tạo -> Tải đúng taskId -> Xóa logo).
+pub async fn run_happywan_batch(
+    cfg: &Config,
+    prompts: Vec<PromptSpec>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    cfg.validate()?;
+    let session = launch_cdp(cfg).await?;
+    let mut stop_work = stop.clone();
+    let work = async {
+        ensure_google(&session.browser, cfg, &mut stop_work).await?;
+        happywan_batch(&session.browser, cfg, &prompts, &mut stop_work).await
+    };
+    let result = tokio::select! {
+        r = work => r,
+        true = stopped(&mut stop) => Err(anyhow!("Đã dừng theo yêu cầu")),
+    };
+    match &result {
+        Ok(()) => say!("[{}] Hoàn tất HappyWan.", cfg.email),
+        Err(e) => say!("[{}] Lỗi HappyWan: {e:#}", cfg.email),
+    }
+    session.close().await;
+    result
+}
+
+/// Chạy trọn gói CẢ 2 WEB (Google -> fal.ai -> HappyWan) cho MỘT tài khoản trên cùng 1 phiên Chrome.
+pub async fn run_both_batch(
+    cfg: &Config,
+    prompts: Vec<PromptSpec>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    cfg.validate()?;
+    let session = launch_cdp(cfg).await?;
+    let mut stop_work = stop.clone();
+    let work = async {
+        ensure_google(&session.browser, cfg, &mut stop_work).await?;
+        if let Err(e) = fal_batch(&session.browser, cfg, &prompts, &mut stop_work).await {
+            if *stop_work.borrow() {
+                return Err(e);
+            }
+            say!("[{}] Lỗi fal.ai (vẫn chạy tiếp HappyWan): {e:#}", cfg.email);
+        }
+        happywan_batch(&session.browser, cfg, &prompts, &mut stop_work).await
+    };
+    let result = tokio::select! {
+        r = work => r,
+        true = stopped(&mut stop) => Err(anyhow!("Đã dừng theo yêu cầu")),
+    };
+    match &result {
+        Ok(()) => say!("[{}] Hoàn tất CẢ 2 WEB (fal.ai + HappyWan).", cfg.email),
+        Err(e) => say!("[{}] Lỗi chạy 2 web: {e:#}", cfg.email),
     }
     session.close().await;
     result
@@ -2359,6 +3043,8 @@ pub fn open_chrome_clean(base: &Config, email: &str, url: &str) -> Result<()> {
     say!("Mở Chrome sạch [{}] tại {}", cfg.email, target);
     std::process::Command::new(chrome)
         .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--window-position=100,80")
+        .arg("--window-size=1280,860")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg(target)
