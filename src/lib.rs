@@ -185,6 +185,19 @@ pub fn take_logs() -> Vec<String> {
     std::mem::take(&mut *LOG.lock().unwrap())
 }
 
+/// Ghi full (không cắt) một bản ghi API ra `logs/happywan_capture_full.txt` để phân tích
+/// cấu trúc endpoint tạo/poll task mà không bị log cắt ngắn.
+fn append_capture(kind: &str, url: &str, body: &str) {
+    let path = log_file_path()
+        .parent()
+        .map(|d| d.join("happywan_capture_full.txt"))
+        .unwrap_or_else(|| PathBuf::from("logs/happywan_capture_full.txt"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "===== {} [{}] {} =====\n{}\n", kind, now_hms(), url, body);
+    }
+}
+
 macro_rules! say {
     ($($t:tt)*) => { $crate::log_line(format!($($t)*)) };
 }
@@ -601,6 +614,39 @@ fn find_mp4(t: &str) -> Option<String> {
         return None;
     }
     Some(url.to_string())
+}
+
+/// Đọc giá trị chuỗi của một field JSON dạng `"key":"<value>"` (bỏ qua biến thể `"key":null`).
+/// Trả về occurrence đầu tiên có giá trị chuỗi.
+fn json_string_field(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let idx = body.find(&pat)? + pat.len();
+    let rest = &body[idx..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Từ body JSON của HappyWan (gw.happyhorse.com/api/task/{id} hoặc workspaces), nếu task đã
+/// SUCCEEDED thì trả về URL mp4 tốt nhất. Ưu tiên bản transcode bền (720p_h264 `?v=2`,
+/// rồi 480p_h264), nếu chưa có thì dùng `resultVideoUrl` (link ký, hết hạn nhanh).
+/// Trả về (url, is_durable).
+fn find_hw_mp4(body: &str) -> Option<(String, bool)> {
+    if !body.contains("SUCCEEDED") {
+        return None;
+    }
+    for key in ["720p_h264", "480p_h264"] {
+        if let Some(u) = json_string_field(body, key) {
+            if u.contains(".mp4") {
+                return Some((u, true));
+            }
+        }
+    }
+    if let Some(u) = json_string_field(body, "resultVideoUrl") {
+        if u.contains(".mp4") {
+            return Some((u, false));
+        }
+    }
+    None
 }
 
 /// Trích cookie fal.ai (gồm cả httpOnly) từ trình duyệt để dùng cho chế độ không-Chrome.
@@ -1294,17 +1340,20 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
     }
 }
 
-/// Đăng nhập happywan rồi BẮT request API tạo video: điền prompt, bấm nút tạo,
-/// log mọi POST tới backend (happyhorse/aorizon/happyshrimp) kèm payload + response.
+/// Đăng nhập HappyWan, đợi NGƯỜI DÙNG tự bấm "tạo video" trên cửa sổ Chrome (bắt buộc, để qua
+/// anti-bot Alibaba `bx-ua` — click tự động bị chặn RGV587), rồi TỰ ĐỘNG: bắt taskId từ
+/// `POST /api/v2/tasks`, theo dõi trạng thái qua chính traffic poll của frontend
+/// (`gw.happyhorse.com/api/task/{id}`), và khi SUCCEEDED thì tải mp4 về (ưu tiên bản 720p
+/// transcode bền) theo `video_out_path`.
 async fn happywan_capture(
     browser: &Browser,
     cfg: &Config,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     use chromiumoxide::cdp::browser_protocol::network::{
-        EnableParams, EventRequestWillBeSent, EventResponseReceived, GetRequestPostDataParams,
-        GetResponseBodyParams,
+        EnableParams, EventResponseReceived, GetResponseBodyParams,
     };
+    use std::sync::Arc;
 
     // Đảm bảo đã đăng nhập.
     happywan_login(browser, cfg, stop).await?;
@@ -1328,39 +1377,16 @@ async fn happywan_capture(
             && !u.contains("fourier.")
     }
 
-    // Log mọi POST tới backend kèm payload.
-    if let Ok(mut reqs) = page.event_listener::<EventRequestWillBeSent>().await {
-        let page_req = page.clone();
-        tokio::spawn(async move {
-            while let Some(ev) = reqs.next().await {
-                let u = ev.request.url.clone();
-                let m = ev.request.method.clone();
-                if is_backend(&u) && m.eq_ignore_ascii_case("post") {
-                    log_line(format!("[API REQ] {m} {u}"));
-                    if ev.request.has_post_data == Some(true) {
-                        let rid = ev.request_id.clone();
-                        let p = page_req.clone();
-                        tokio::spawn(async move {
-                            for d in [150u64, 500, 1200, 2500] {
-                                sleep(Duration::from_millis(d)).await;
-                                if let Ok(r) =
-                                    p.execute(GetRequestPostDataParams::new(rid.clone())).await
-                                {
-                                    let body: String = r.post_data.chars().take(1800).collect();
-                                    log_line(format!("          payload: {body}"));
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
-    }
+    // Trạng thái dùng chung giữa listener và vòng chờ.
+    let task_id: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
+    let durable_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None)); // 720p/480p ?v=2 (bền)
+    let signed_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None)); // resultVideoUrl auth_key
 
-    // Log response của các endpoint liên quan tạo task (kèm body ngắn).
     if let Ok(mut res) = page.event_listener::<EventResponseReceived>().await {
         let page_body = page.clone();
+        let task_id = task_id.clone();
+        let durable_url = durable_url.clone();
+        let signed_url = signed_url.clone();
         tokio::spawn(async move {
             while let Some(ev) = res.next().await {
                 let u = ev.response.url.clone();
@@ -1368,102 +1394,134 @@ async fn happywan_capture(
                     continue;
                 }
                 let lu = u.to_lowercase();
-                let interesting = ["task", "generat", "submit", "creat", "video", "status",
-                    "result", "detail", "record", "mine", "page", "query", "list", "work"]
-                    .iter()
-                    .any(|k| lu.contains(k))
-                    && !lu.contains("points") && !lu.contains("inbox");
-                if interesting {
-                    log_line(format!("[API RES] {} {}", ev.response.status, u));
-                    let rid = ev.request_id.clone();
-                    let p = page_body.clone();
-                    tokio::spawn(async move {
-                        sleep(Duration::from_millis(900)).await;
-                        if let Ok(b) = p.execute(GetResponseBodyParams::new(rid)).await {
-                            let body: String = b.body.chars().take(2000).collect();
-                            log_line(format!("          body: {body}"));
-                        }
-                    });
+                let is_create = lu.contains("/api/v2/tasks") && !lu.contains("/price");
+                // Chỉ cần body cho: tạo task (lấy id) + endpoint trạng thái/danh sách.
+                let want = is_create || lu.contains("/task/") || lu.contains("workspace");
+                if !want {
+                    continue;
                 }
+                let rid = ev.request_id.clone();
+                let p = page_body.clone();
+                let task_id = task_id.clone();
+                let durable_url = durable_url.clone();
+                let signed_url = signed_url.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(400)).await;
+                    let body = match p.execute(GetResponseBodyParams::new(rid)).await {
+                        Ok(b) => b.body.clone(),
+                        Err(_) => return,
+                    };
+                    // taskId từ response TẠO TASK thành công (bỏ qua lần RGV587 success:false).
+                    if is_create
+                        && task_id.lock().unwrap().is_none()
+                        && body.contains("\"success\":true")
+                    {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                            if let Some(id) = v
+                                .get("data")
+                                .and_then(|d| d.get("id"))
+                                .and_then(|i| i.as_i64())
+                            {
+                                *task_id.lock().unwrap() = Some(id);
+                                log_line(format!("[happywan] Đã tạo task, taskId={id}"));
+                            }
+                        }
+                    }
+                    // URL mp4 khi SUCCEEDED.
+                    if let Some((url, durable)) = find_hw_mp4(&body) {
+                        if durable {
+                            let mut slot = durable_url.lock().unwrap();
+                            if slot.is_none() {
+                                log_line("[happywan] Bắt được URL video bền (transcode).".to_string());
+                            }
+                            *slot = Some(url);
+                        } else {
+                            let mut slot = signed_url.lock().unwrap();
+                            if slot.is_none() {
+                                log_line("[happywan] Bắt được URL video (link ký).".to_string());
+                            }
+                            *slot = Some(url);
+                        }
+                    }
+                });
             }
         });
     }
 
-    // Điền prompt vào ô mô tả (React-friendly: dùng native setter + sự kiện input).
-    let prompt = "a cute orange cat playing with a ball of yarn, cozy room";
-    say!("[capture] Điền prompt: {prompt}");
-    let p_js = serde_json::to_string(prompt).unwrap();
-    let filled = page
-        .evaluate_expression(format!(
-            r#"(() => {{
-                const txt = {p_js};
-                const el = document.querySelector('textarea, [contenteditable="true"], [role="textbox"]');
-                if (!el) return 'no-editor';
-                el.focus();
-                if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {{
-                    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-                    setter.call(el, txt);
-                    el.dispatchEvent(new Event('input', {{bubbles:true}}));
-                }} else {{
-                    el.textContent = txt;
-                    el.dispatchEvent(new InputEvent('input', {{bubbles:true, data:txt}}));
-                }}
-                return 'filled:' + el.tagName + ' value=' + ((el.value||el.textContent||'').slice(0,30));
-            }})()"#
-        ))
-        .await
-        .ok()
-        .and_then(|v| v.into_value::<String>().ok())
-        .unwrap_or_default();
-    say!("[capture] Điền: {filled}");
-    sleep(Duration::from_millis(1200)).await;
+    say!(">>> [happywan] HÃY GÕ PROMPT + BẤM NÚT TẠO VIDEO trên cửa sổ Chrome (bước này phải làm tay để qua anti-bot). Rồi để yên — tool tự poll trạng thái và tải video khi xong.");
 
-    // Tìm nút icon (có svg) ngay cạnh/dưới ô prompt, bên phải nhất = nút gửi.
-    say!("[capture] Bấm nút tạo video...");
-    let clicked = page
-        .evaluate_expression(
-            r#"(() => {
-                const ed = document.querySelector('textarea, [contenteditable="true"]');
-                if (!ed) return 'no-editor';
-                const er = ed.getBoundingClientRect();
-                const btns = [...document.querySelectorAll('button')]
-                    .filter(b => !b.disabled && b.offsetParent && b.querySelector('svg'));
-                const near = btns.filter(b => {
-                    const r = b.getBoundingClientRect();
-                    return r.top >= er.top - 10 && r.top <= er.bottom + 140 && r.left >= er.left;
-                });
-                near.sort((a, c) => c.getBoundingClientRect().right - a.getBoundingClientRect().right);
-                const b = near[0];
-                if (b) {
-                    const r = b.getBoundingClientRect();
-                    b.click();
-                    return 'clicked @' + Math.round(r.left) + ',' + Math.round(r.top);
-                }
-                return 'no-submit (svg-btn near editor=' + near.length + ', total=' + btns.length + ')';
-            })()"#,
-        )
-        .await
-        .ok()
-        .and_then(|v| v.into_value::<String>().ok())
-        .unwrap_or_default();
-    say!("[capture] Kết quả bấm: {clicked}");
-
-    // Chờ và để các request chạy; giữ mở tới khi dừng/hết giờ (đủ lâu cho video sinh xong).
-    let deadline = Instant::now() + Duration::from_secs(cfg.manual_timeout_secs.max(600));
-    say!("[capture] Đang bắt request API... (nút gửi ở góc dưới phải khung soạn nếu cần bấm tay)");
+    // Chờ URL video. Ưu tiên bản bền; nếu chỉ có link ký thì chờ thêm chút cho bản bền xuất hiện.
+    let deadline = Instant::now() + Duration::from_secs(cfg.manual_timeout_secs.max(900));
+    let mut signed_since: Option<Instant> = None;
+    let mut chosen: Option<String> = None;
+    let mut last_log = Instant::now();
     loop {
         if *stop.borrow() {
-            break;
+            bail!("Đã dừng theo yêu cầu");
         }
         if Instant::now() > deadline {
-            say!("[capture] Hết giờ chờ.");
             break;
         }
-        sleep(Duration::from_secs(1)).await;
+        let d = durable_url.lock().unwrap().clone();
+        if let Some(u) = d {
+            chosen = Some(u);
+            break;
+        }
+        let s = signed_url.lock().unwrap().clone();
+        if let Some(u) = s {
+            if signed_since.is_none() {
+                signed_since = Some(Instant::now());
+            }
+            // Chờ tối đa 12s xem có bản transcode bền không, rồi mới dùng link ký.
+            if signed_since.unwrap().elapsed() > Duration::from_secs(12) {
+                chosen = Some(u);
+                break;
+            }
+        }
+        if last_log.elapsed() > Duration::from_secs(20) {
+            let tid = *task_id.lock().unwrap();
+            match tid {
+                Some(id) => say!("[happywan] Đang chờ video sinh xong (taskId={id})..."),
+                None => say!("[happywan] Đang chờ bạn bấm tạo video..."),
+            }
+            last_log = Instant::now();
+        }
+        sleep(Duration::from_secs(2)).await;
     }
+
+    let mp4 = chosen.context("[happywan] Hết giờ mà chưa bắt được URL video (task chưa SUCCEEDED?)")?;
+    say!("[happywan] URL video: {mp4}");
+
+    // Tên file theo cấu hình (dùng taskId làm {chat}).
+    let tid_str = task_id
+        .lock()
+        .unwrap()
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| "happywan".to_string());
+
+    say!("[happywan] Đang tải video...");
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()?;
+    let bytes = client
+        .get(&mp4)
+        .header("referer", "https://www.happywan.com/")
+        .send()
+        .await
+        .context("Tải mp4 thất bại")?
+        .bytes()
+        .await
+        .context("Đọc bytes mp4 thất bại")?;
+    let file = video_out_path(cfg, &tid_str);
+    std::fs::write(&file, &bytes).with_context(|| format!("Không ghi được {}", file.display()))?;
+    say!(
+        "[happywan] ✅ Đã lưu video {} ({} KB)",
+        file.display(),
+        bytes.len() / 1024
+    );
     Ok(())
 }
+
 
 /// RECON: login HappyWan rồi ghi lại MỌI request backend (GET/POST) + body, KHÔNG bấm tạo
 /// (không tốn credit). Mục đích: lộ endpoint danh sách/trạng thái task + field URL mp4.
@@ -1518,13 +1576,16 @@ async fn happywan_inspect(
                 if ev.request.has_post_data == Some(true) {
                     let rid = ev.request_id.clone();
                     let p = page_req.clone();
+                    let url_full = u.clone();
                     tokio::spawn(async move {
                         for d in [150u64, 500, 1200] {
                             sleep(Duration::from_millis(d)).await;
                             if let Ok(r) = p.execute(GetRequestPostDataParams::new(rid.clone())).await
                             {
-                                let body: String = r.post_data.chars().take(1200).collect();
+                                let full = r.post_data.clone();
+                                let body: String = full.chars().take(1200).collect();
                                 log_line(format!("      payload: {body}"));
+                                append_capture("REQ", &url_full, &full);
                                 break;
                             }
                         }
@@ -1546,11 +1607,13 @@ async fn happywan_inspect(
                 if worth_body(&u) {
                     let rid = ev.request_id.clone();
                     let p = page_body.clone();
+                    let url_full = u.clone();
                     tokio::spawn(async move {
                         sleep(Duration::from_millis(900)).await;
                         if let Ok(b) = p.execute(GetResponseBodyParams::new(rid)).await {
                             let body: String = b.body.chars().take(1800).collect();
                             log_line(format!("      body: {body}"));
+                            append_capture("RES", &url_full, &b.body);
                         }
                     });
                 }
@@ -3161,4 +3224,54 @@ pub async fn run_job(
     }
     say!("Đã đóng trình duyệt.");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Body thật (rút gọn) từ gw.happyhorse.com/api/task/{id} lúc SUCCEEDED có tansferVideosUrls.
+    const HW_DONE: &str = r#"{"errorCode":null,"errorMsg":null,"data":{"taskId":908862624,"status":"SUCCEEDED","progress":100,"resultVideoUrl":null,"resultVideoMediaId":null,"duration":null,"concurrentResults":[{"slotIndex":0,"status":"SUCCEEDED","resultVideoMediaId":918920278,"resultVideoUrl":"https://cdn.aorizon.cn/model-gen-video/aaa-bbb/output.mp4?auth_key=1797866646-388fb5-0-ebc4","tansferVideosUrls":{"480p_h264":"https://cdn.aorizon.cn/output/480p_h264/aaa-bbb/output/video.mp4?v=2","720p_h264":"https://cdn.aorizon.cn/output/720p_h264/aaa-bbb/output/video.mp4?v=2"},"resultCoverUrl":"https://cdn.aorizon.cn/covers/x.jpg?v=2","durationMs":5042}]},"success":true}"#;
+
+    // Body lúc vừa SUCCEEDED, CHƯA có transcode (chỉ link ký).
+    const HW_DONE_SIGNED_ONLY: &str = r#"{"data":{"taskId":908862624,"status":"SUCCEEDED","resultVideoUrl":null,"concurrentResults":[{"status":"SUCCEEDED","resultVideoUrl":"https://cdn.aorizon.cn/model-gen-video/aaa-bbb/output.mp4?auth_key=1797866644-11f55f-0-3a3c","tansferVideosUrls":{}}]},"success":true}"#;
+
+    // Body lúc còn chạy.
+    const HW_RUNNING: &str = r#"{"data":{"taskId":908862624,"status":"RUNNING","progress":42,"concurrentResults":[{"status":"RUNNING"}]},"success":true}"#;
+
+    #[test]
+    fn hw_prefers_durable_720p() {
+        let (url, durable) = find_hw_mp4(HW_DONE).expect("phải bắt được URL");
+        assert!(durable, "phải là bản bền");
+        assert_eq!(
+            url,
+            "https://cdn.aorizon.cn/output/720p_h264/aaa-bbb/output/video.mp4?v=2"
+        );
+    }
+
+    #[test]
+    fn hw_falls_back_to_signed() {
+        let (url, durable) = find_hw_mp4(HW_DONE_SIGNED_ONLY).expect("phải bắt được URL ký");
+        assert!(!durable, "phải là link ký (chưa bền)");
+        assert!(url.contains("output.mp4?auth_key="));
+    }
+
+    #[test]
+    fn hw_none_while_running() {
+        assert!(find_hw_mp4(HW_RUNNING).is_none(), "đang chạy thì chưa có URL");
+    }
+
+    #[test]
+    fn hw_taskid_parse() {
+        let v: serde_json::Value = serde_json::from_str(HW_DONE).unwrap();
+        let id = v.get("data").and_then(|d| d.get("taskId")).and_then(|i| i.as_i64());
+        assert_eq!(id, Some(908862624));
+    }
+
+    #[test]
+    fn json_field_skips_null() {
+        // "resultVideoUrl":null ở top-level phải bị bỏ qua, lấy cái lồng bên trong.
+        let u = json_string_field(HW_DONE_SIGNED_ONLY, "resultVideoUrl").unwrap();
+        assert!(u.starts_with("https://"));
+    }
 }
