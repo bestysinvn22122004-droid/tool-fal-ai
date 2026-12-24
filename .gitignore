@@ -30,3 +30,6 @@ Thumbs.db
 desktop.ini
 
 __pycache__/
+
+happywan_pool.json
+fal_pool.json

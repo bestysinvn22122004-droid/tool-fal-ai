@@ -744,14 +744,17 @@ async fn click_by_text(page: &Page, text: &str) -> bool {
     .await
 }
 
-/// Click nút Google "Tiếp tục / Continue / Cho phép / Allow" (màn hình đồng ý OAuth).
+/// Click nút Google "Tiếp tục / Continue / Cho phép / Allow / Tôi hiểu / I understand" (màn hình đồng ý OAuth hoặc Workspace).
 async fn click_google_continue(page: &Page) -> bool {
     js_bool(
         page,
         r#"(() => {
-            const re = /^(continue|tiếp tục|allow|cho phép)$/i;
-            const el = [...document.querySelectorAll('button, [role="button"]')]
-                .find(e => re.test((e.innerText || '').trim()) && e.offsetParent !== null);
+            const re = /^(continue|tiếp tục|allow|cho phép|i understand|tôi hiểu|accept|chấp nhận|confirm|xác nhận)$/i;
+            const el = [...document.querySelectorAll('button, [role="button"], input[type="submit"]')]
+                .find(e => {
+                    const label = (e.innerText || e.value || '').trim();
+                    return re.test(label) && e.offsetParent !== null;
+                });
             if (el) { el.click(); return true; }
             return false;
         })()"#
@@ -1185,6 +1188,7 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
     let mut ok_streak = 0;
     let mut oauth_attempts: u32 = 1; // đã bấm 1 lần ở trên
     let mut tried_signup = false;
+    let mut silent_retries: u32 = 0;
 
     loop {
         if *stop.borrow() {
@@ -1232,22 +1236,28 @@ async fn fal_login(browser: &Browser, cfg: &Config, stop: &mut watch::Receiver<b
         if !google_seen && !fal_logged_in(&page).await && last_click.elapsed() > Duration::from_secs(4)
         {
             if oauth_attempts >= MAX_OAUTH {
-                // Đã thử đủ số lần mà vẫn quay về fal chưa đăng nhập → dừng, chụp lỗi (không spam).
                 let err = fal_error_text(&page).await;
-                let shot = cfg
-                    .base_dir
-                    .join(format!("fal_login_error_{}.png", safe_name(cfg.email.trim())));
-                let _ = page.save_screenshot(ScreenshotParams::builder().build(), &shot).await;
-                bail!(
-                    "[fal] Đăng nhập thất bại sau {MAX_OAUTH} lần thử ({}){}. Ảnh: {}",
-                    cfg.email.trim(),
-                    if err.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — fal báo: \"{err}\"")
-                    },
-                    shot.display()
-                );
+                if err.is_empty() && !last_url.contains("error=") && silent_retries < 2 {
+                    silent_retries += 1;
+                    oauth_attempts = 0;
+                    say!("[fal] Bị đẩy về màn hình login chính (không có thông báo lỗi) — tự log lại (lần {silent_retries}/2)...");
+                } else {
+                    // Đã thử đủ số lần mà vẫn quay về fal chưa đăng nhập → dừng, chụp lỗi (không spam).
+                    let shot = cfg
+                        .base_dir
+                        .join(format!("fal_login_error_{}.png", safe_name(cfg.email.trim())));
+                    let _ = page.save_screenshot(ScreenshotParams::builder().build(), &shot).await;
+                    bail!(
+                        "[fal] Đăng nhập thất bại sau {MAX_OAUTH} lần thử ({}){}. Ảnh: {}",
+                        cfg.email.trim(),
+                        if err.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — fal báo: \"{err}\"")
+                        },
+                        shot.display()
+                    );
+                }
             }
             if !tried_signup
                 && (last_url.contains("error=") || last_url.contains("/login"))

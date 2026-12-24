@@ -22,7 +22,8 @@
    - **CTA cuối video:** Trong ~2 giây cuối, hiển thị chữ in hoa trắng đậm có bóng mờ ở vùng an toàn dưới-giữa: **`FULL STORY IN THE COMMENT`** đè trực tiếp lên cảnh live đang chạy. **CẤM** màn hình đen, fade-to-black, đứng hình (freeze-frame) hoặc end card rời.
    - Lưu prompt gốc tại: `E:\migoo Dũng\reel_prompts\fb_reel_<key>_<dur>s.txt`.
 3. **Quy tắc chọn nền tảng & chia thời lượng:**
-   - **Video `15s`:** Có thể làm cả 2 video (`M#_1.mp4`, `M#_2.mp4`) bằng **fal.ai (`H3 Max Text to Video`)** trong 1 lượt duy nhất.
+   - **Video `<= 12s`:** Chạy trực tiếp trên **HappyWan** (1 acc đủ credit, ưu tiên lấy acc từ `happywan_pool.py`) và/hoặc **fal.ai**.
+   - **Video `15s`:** Làm cả 2 video (`M#_1.mp4`, `M#_2.mp4`) bằng **fal.ai (`H3 Max Text to Video`)**. **Mỗi acc fal.ai có `2` lượt video (`Videos: 2 left`) nên dùng 1 acc chạy đủ 2 video `15s`** (mở chat mới `https://fal.ai/agent` cho video thứ 2); acc chưa login HappyWan sẽ tự động lưu vào `happywan_pool.py` (tự xóa sau 24h nếu chưa dùng).
    - **Video `>= 20s` (`20s`, `25s`, `30s`):**
      - **Video `_1` (HappyWan):** Dùng **2 acc HappyWan**, chọn model **`HappyWan`** (KHÔNG dùng `Wan 3.0`), **`480P`**, **`9:16`**, chế độ **`Omni reference`**.
        - `20s` → chia **`10s + 10s`**.
@@ -126,3 +127,6 @@
    - Người dùng làm việc ở **cửa sổ Chrome cá nhân riêng** (không mở tab làm việc vào đúng cửa sổ Chrome mà tool đang điều khiển). Khi chạy xong video, tool vẫn tự đóng Chrome bình thường.
 3. **Xóa watermark HappyWan:**
    - Script `E:\tool-video-falai\target\release\inpaint_logo.py` dùng OpenCV phát hiện và inpaint vùng logo góc dưới phải (`--pct 12`).
+4. **Pool tài khoản trong ngày (`happywan_pool.py`):**
+   - Chỉ dùng theo **từng ngày** (qua ngày mới tự động xóa acc cũ). Khi mở `happywan.com`, tự bấm đóng banner/dialog quảng cáo (`button[aria-label="Close dialog"]`) và `Accept All` trước khi bấm `Log in`; nếu gặp Google `"Đã đăng xuất"` / `"Signed out"`, vứt luôn acc đó và đổi acc khác.
+   - Không lưu pool acc fal.ai qua ngày — ngày nào mua/dùng acc ngày hôm đó.
