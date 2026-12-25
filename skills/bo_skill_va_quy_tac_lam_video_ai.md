@@ -21,14 +21,11 @@
    - **Đổi màu quần áo thường ngày:** Tự động đổi **chỉ màu sắc** trang phục thường ngày (giữ nguyên kiểu dáng, chất liệu, form áo/quần). **KHÔNG đổi màu** các đồng phục/trang phục đặc thù mang tính nhận diện (cảnh sát, quân đội, bảo vệ, tù nhân, bác sĩ/y tá, thẩm phán, biker, váy cưới...).
    - **CTA cuối video:** Trong ~2 giây cuối, hiển thị chữ in hoa trắng đậm có bóng mờ ở vùng an toàn dưới-giữa: **`FULL STORY IN THE COMMENT`** đè trực tiếp lên cảnh live đang chạy. **CẤM** màn hình đen, fade-to-black, đứng hình (freeze-frame) hoặc end card rời.
    - Lưu prompt gốc tại: `E:\migoo Dũng\reel_prompts\fb_reel_<key>_<dur>s.txt`.
-3. **Quy tắc chọn nền tảng & chia thời lượng:**
-   - **Video `<= 12s`:** Chạy trực tiếp trên **HappyWan** (1 acc đủ credit, ưu tiên lấy acc từ `happywan_pool.py`) và/hoặc **fal.ai**.
-   - **Video `15s`:** Làm cả 2 video (`M#_1.mp4`, `M#_2.mp4`) bằng **fal.ai (`H3 Max Text to Video`)**. **Mỗi acc fal.ai có `2` lượt video (`Videos: 2 left`) nên dùng 1 acc chạy đủ 2 video `15s`** (mở chat mới `https://fal.ai/agent` cho video thứ 2); acc chưa login HappyWan sẽ tự động lưu vào `happywan_pool.py` (tự xóa sau 24h nếu chưa dùng).
-   - **Video `>= 20s` (`20s`, `25s`, `30s`):**
-     - **Video `_1` (HappyWan):** Dùng **2 acc HappyWan**, chọn model **`HappyWan`** (KHÔNG dùng `Wan 3.0`), **`480P`**, **`9:16`**, chế độ **`Omni reference`**.
-       - `20s` → chia **`10s + 10s`**.
-       - `25s` hoặc `>25s` (`30s`) → rút gọn nhịp prompt để mỗi acc làm **`12s + 12s`**.
-     - **Video `_2` (MiniMax H3 trên fal.ai):** Dùng **2 acc fal.ai** (`H3 Max Text to Video` `15s` cho Phần 1 → trích frame cuối → `H3 Max Image to Video` `10s` hoặc `15s` cho Phần 2).
+3. **Quy tắc chọn nền tảng & chia thời lượng (cập nhật 25/12):**
+   - **Khi `fal.ai` đang lỗi / chặn:** Toàn bộ làm bằng **HappyWan** (`480P`, `9:16`, model `HappyWan`, cả 2 video `M#_1.mp4` và `M#_2.mp4`), mua loại acc đang cấu hình trong tool (`product 6`, fallback `4147/4155/4158/4160/4260`):
+     - **Video gốc `<= 15s` (`15s`):** Viết prompt gọn **`12s`**, còn khi chọn số giây trên HappyWan (`480P` = `3 credits/giây`) thì **tự động đọc số credit hiện có `C` của acc để chọn `opt_sec = min(15, max(12, C // 3))` (min `12s`, max `15s`)** nhằm tối ưu triệt để số điểm của acc (**chạy song song 2 Chrome tách port CDP cho 2 video của 1 prompt cùng lúc**).
+     - **Video trên `15s` (`20s`, `25s`, `30s`):** Chia 2 cảnh và ghép 2 clip (`10s + 10s` hoặc `12s + 12s`) trên HappyWan (`happywan-long-video`).
+   - *(Khi `fal.ai` hoạt động bình thường trở lại: `15s` chạy fal.ai `H3 Max Text to Video`; `>= 20s` làm 1 bản HappyWan + 1 bản MiniMax H3).*
 4. **Lưu file & cập nhật Excel:**
    - Lưu thành phẩm vào `E:\Hoàng công việc\CTV 26-11\` với tên `M#_1.mp4`, `M#_2.mp4`...
    - Cập nhật file `C:\Users\admin\Downloads\danh_sach_reel_migoo.xlsx` (sheet `Danh sach Reel`), giữ **đúng thứ tự `STT`** và link Facebook Reel tương ứng.
